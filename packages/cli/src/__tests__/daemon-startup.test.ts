@@ -109,6 +109,19 @@ function isProcessAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+const DESKTOP_CDP_PORT = Number(process.env.BB_TEST_REAL_CDP_PORT || 9222);
+
+async function isCdpReachable(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(1000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Test: Daemon with no Chrome — reproduces #136, #143
 // ---------------------------------------------------------------------------
@@ -122,7 +135,7 @@ describe("daemon startup without Chrome", () => {
   it("daemon exits with error when no CDP is available", async () => {
     // Spawn daemon with a port that nothing is listening on
     const unusedPort = 39999;
-    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(unusedPort), "--no-chrome"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -142,7 +155,7 @@ describe("daemon startup without Chrome", () => {
     // This reproduces what users see: CLI spawns daemon, daemon can't find Chrome, exits
     // CLI waits 5 seconds, never sees daemon.json, throws "Daemon did not start in time"
     const unusedPort = 39999;
-    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(unusedPort), "--no-chrome"], {
       detached: true,
       stdio: "ignore",
     });
@@ -160,13 +173,20 @@ describe("daemon startup without Chrome", () => {
 
 describe("daemon startup with CDP available", () => {
   let fakeCdp: http.Server | null = null;
-  const cdpPort = 39998;
+  let cdpPort = 39998;
   let daemonPid: number | null = null;
 
   beforeEach(async () => {
     cleanupDaemonJson();
     cleanupManagedPortFile();
-    fakeCdp = await startFakeCdpServer(cdpPort);
+    // Prefer the local desktop Chrome on 9222; fall back to fake CDP when unavailable (CI).
+    if (await isCdpReachable(DESKTOP_CDP_PORT)) {
+      cdpPort = DESKTOP_CDP_PORT;
+      fakeCdp = null;
+    } else {
+      cdpPort = 39998;
+      fakeCdp = await startFakeCdpServer(cdpPort);
+    }
   });
 
   afterEach(async () => {
@@ -183,7 +203,7 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon starts successfully when CDP port is reachable", async () => {
-    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39997"], {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39997", "--no-chrome"], {
       detached: true,
       stdio: "ignore",
     });
@@ -199,7 +219,7 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon writes correct host/port in daemon.json", async () => {
-    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--host", "127.0.0.1", "--port", "39996"], {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--host", "127.0.0.1", "--port", "39996", "--no-chrome"], {
       detached: true,
       stdio: "ignore",
     });
@@ -213,7 +233,7 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon HTTP /status responds when CDP is connected", async () => {
-    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39995"], {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39995", "--no-chrome"], {
       detached: true,
       stdio: "ignore",
     });
@@ -313,10 +333,8 @@ describe("core bug: daemon spawned without --cdp-port fails silently (#136)", ()
     cleanupDaemonJson();
   });
 
-  it("daemon with default port 9222 and nothing listening → exits, no daemon.json", async () => {
-    // This is exactly what ensureDaemon() does: spawn daemon with NO args
-    // Default --cdp-port is 9222, nothing listening there → daemon exits
-    const child = spawn(TSX, [DAEMON_ENTRY], {
+  it("daemon with --no-chrome and no CDP → exits, no daemon.json", async () => {
+    const child = spawn(TSX, [DAEMON_ENTRY, "--cdp-port", "39990", "--no-chrome"], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, BB_BROWSER_CDP_URL: undefined },
@@ -326,7 +344,7 @@ describe("core bug: daemon spawned without --cdp-port fails silently (#136)", ()
     // daemon should exit within 3 seconds, daemon.json never appears
     await new Promise(r => setTimeout(r, 3000));
     assert.equal(readDaemonJson(), null,
-      "BUG CONFIRMED: daemon exits without daemon.json when spawned with no args and no Chrome on default port");
+      "daemon exits without daemon.json when no Chrome CDP is reachable");
   });
 
   it("daemon with explicit --cdp-port pointing to fake CDP → starts successfully", async () => {

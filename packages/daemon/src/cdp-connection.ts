@@ -34,29 +34,6 @@ export interface CdpTargetInfo {
 // Stealth — hide headless/automation fingerprints
 // ---------------------------------------------------------------------------
 
-const STEALTH_USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.7827.22 Safari/537.36";
-
-const STEALTH_UA_METADATA = {
-  brands: [
-    { brand: "Chromium", version: "149" },
-    { brand: "Google Chrome", version: "149" },
-    { brand: "Not.A/Brand", version: "24" },
-  ],
-  fullVersionList: [
-    { brand: "Chromium", version: "149.0.7827.22" },
-    { brand: "Google Chrome", version: "149.0.7827.22" },
-    { brand: "Not.A/Brand", version: "24.0.0.0" },
-  ],
-  platform: "macOS",
-  platformVersion: "10.15.7",
-  architecture: "x86",
-  bitness: "64",
-  model: "",
-  mobile: false,
-  wow64: false,
-};
-
 const STEALTH_SCRIPT = `
 (() => {
   if (window.__bbStealthApplied) return;
@@ -272,6 +249,12 @@ function connectWebSocket(url: string): Promise<WebSocket> {
   });
 }
 
+/** Bounded backoff for unexpected CDP WebSocket closures (1s -> 2s -> 5s cap). */
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000];
+const RECONNECT_MAX_DELAY_MS = 5000;
+const RECONNECT_MAX_ATTEMPTS = 6;
+const RECONNECT_JITTER = 0.15;
+
 function normalizeHeaders(headers: unknown): Record<string, string> | undefined {
   if (!headers || typeof headers !== "object") return undefined;
   return Object.fromEntries(
@@ -301,6 +284,9 @@ export class CdpConnection {
   currentTargetId: string | undefined;
 
   private connectionPromise: Promise<void> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private disposed = false;
   private _connected = false;
 
   /** Last connection error (for diagnostics in 503 responses). */
@@ -328,27 +314,42 @@ export class CdpConnection {
    * Idempotent — returns immediately if already connected.
    */
   async connect(): Promise<void> {
-    if (this._connected) return;
+    return this.connectInternal(false);
+  }
+
+  private async connectInternal(preserveWaiters: boolean): Promise<void> {
+    if (this.connected) return;
     if (this.connectionPromise) return this.connectionPromise;
 
     this.connectionPromise = this.doConnect();
     try {
       await this.connectionPromise;
       this.lastError = null;
+      this.reconnectAttempt = 0;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
-      const connErr = new Error(this.lastError);
-      for (const waiter of this.readyWaiters) {
-        waiter.reject(connErr);
+      if (!preserveWaiters) {
+        const connErr = new Error(this.lastError);
+        for (const waiter of this.readyWaiters) {
+          waiter.reject(connErr);
+        }
+        this.readyWaiters = [];
+        // Bounded retry also covers a transient CDP outage during daemon startup.
+        if (!this.disposed) {
+          this.scheduleReconnect();
+        }
+        throw err;
       }
-      this.readyWaiters = [];
-      throw err;
     } finally {
       this.connectionPromise = null;
     }
   }
 
   private async doConnect(): Promise<void> {
+    // Session IDs belong to a single WebSocket; drop stale ones before re-attaching.
+    this.sessions.clear();
+    this.attachedTargets.clear();
+
     const versionData = (await fetchJson(
       `http://${this.host}:${this.port}/json/version`,
     )) as JsonObject;
@@ -382,8 +383,12 @@ export class CdpConnection {
 
   /** Wait until CDP connection is established (for two-phase startup). */
   waitUntilReady(): Promise<void> {
-    if (this._connected) return Promise.resolve();
-    if (this.lastError) return Promise.reject(new Error(this.lastError));
+    if (this.connected) return Promise.resolve();
+    // During a scheduled/in-flight auto-reconnect, keep callers waiting rather
+    // than rejecting immediately on the last close error.
+    if (this.lastError && !this.reconnectTimer && !this.connectionPromise) {
+      return Promise.reject(new Error(this.lastError));
+    }
     return new Promise<void>((resolve, reject) => {
       this.readyWaiters.push({ resolve, reject });
     });
@@ -391,6 +396,11 @@ export class CdpConnection {
 
   /** Gracefully close the CDP connection. */
   disconnect(): void {
+    this.disposed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.socket) {
       try {
         this.socket.close();
@@ -536,15 +546,28 @@ export class CdpConnection {
     });
 
     ws.on("close", () => {
-      this._connected = false;
+      // Ignore a stale socket whose replacement already owns connection state.
+      if (this.socket !== ws) return;
       this.socket = null;
-      this.lastError = "CDP WebSocket closed unexpectedly";
+      const wasConnected = this._connected;
+      this._connected = false;
+      if (wasConnected) {
+        this.lastError = "CDP WebSocket closed unexpectedly";
+      }
       for (const p of this.pending.values()) {
         p.reject(new Error("CDP connection closed"));
       }
       this.pending.clear();
 
-      const closeErr = new Error(this.lastError);
+      if (wasConnected && !this.disposed) {
+        console.error(
+          `[CDP] WebSocket closed, scheduling reconnect (next attempt ${this.reconnectAttempt + 1}/${RECONNECT_MAX_ATTEMPTS})`,
+        );
+        this.scheduleReconnect();
+        return;
+      }
+
+      const closeErr = new Error(this.lastError ?? "CDP connection closed");
       for (const waiter of this.readyWaiters) {
         waiter.reject(closeErr);
       }
@@ -552,6 +575,48 @@ export class CdpConnection {
     });
 
     ws.on("error", () => {});
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer || this.connectionPromise) return;
+    if (this.reconnectAttempt >= RECONNECT_MAX_ATTEMPTS) {
+      this.lastError = "CDP WebSocket reconnect exhausted";
+      console.error(`[CDP] Reconnect abandoned after ${this.reconnectAttempt} attempts`);
+      const err = new Error(this.lastError);
+      for (const waiter of this.readyWaiters) {
+        waiter.reject(err);
+      }
+      this.readyWaiters = [];
+      return;
+    }
+    const base = RECONNECT_DELAYS_MS[
+      Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+    ];
+    const delay = Math.round(
+      Math.min(base, RECONNECT_MAX_DELAY_MS) * (1 + (Math.random() * 2 - 1) * RECONNECT_JITTER),
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect();
+    }, delay);
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (this.disposed || this.connected || this.connectionPromise) return;
+    const attemptNo = ++this.reconnectAttempt;
+    try {
+      await this.connectInternal(true);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (this.connected) {
+      console.error(
+        `[CDP] Reconnected on attempt ${attemptNo}, monitoring ${this.tabManager.tabCount} tab(s)`,
+      );
+      this.reconnectAttempt = 0;
+    } else {
+      this.scheduleReconnect();
+    }
   }
 
   // ---------------------------------------------------------------------------

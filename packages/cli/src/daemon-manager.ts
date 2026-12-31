@@ -109,8 +109,26 @@ export async function ensureDaemon(): Promise<void> {
         return;
       }
       if (status.running && status.cdpConnected === false) {
-        await stopDaemon();
-        info = null;
+        // Give the daemon's bounded CDP WebSocket auto-reconnect a short grace
+        // window before replacing the process; avoids two restarts racing.
+        const graceDeadline = Date.now() + 3000;
+        let recovered = false;
+        while (Date.now() < graceDeadline) {
+          await new Promise((r) => setTimeout(r, 250));
+          try {
+            const retry = await httpJson<{ running?: boolean; cdpConnected?: boolean }>(
+              "GET", "/status", info, undefined, 1000,
+            );
+            if (retry.running && retry.cdpConnected !== false) {
+              recovered = true;
+              break;
+            }
+          } catch {}
+        }
+        if (!recovered) {
+          await stopDaemon();
+          info = null;
+        }
       }
     } catch {
       // Daemon process exists but HTTP not responding — stop and respawn
